@@ -1,32 +1,3 @@
-/*==============================================================*/
-/* Databases I / Databases (2025-2026) - Final Project Part II   */
-/* Individual running track events                               */
-/*                                                              */
-/* Run AFTER "Athletics_SQL__Project_Solution.sql" (creates the  */
-/* tables), on the same database.                                */
-/*                                                              */
-/* Contents                                                     */
-/*   Q1 - View   VW_WORLD_RECORDS_SUMMARY                        */
-/*   Q2 - Proc   SP_UPDATE_FINISHING_POSITIONS                   */
-/*   Q3 - Proc   SP_UPDATE_WORLD_RECORDS                         */
-/*   Q4 - Trig   TRG_TRAINED_BY_INS / TRG_TRAINED_BY_UPD         */
-/*   Q5 - Trig   TRG_REGISTRATION_SEX_INS / _UPD                 */
-/*   Q6 - Trig   TRG_EVENT_PARTICIPANTS_INS / _UPD               */
-/*                                                              */
-/* Batch policy (all triggers): in a multi-row INSERT/UPDATE,    */
-/* the valid rows are applied and only the invalid rows are      */
-/* discarded. Nothing is rolled back. A message reports how many */
-/* rows were rejected: severity 10 (informational) when some     */
-/* rows went through, severity 16 when every row was rejected.   */
-/* Neither severity rolls back the transaction.                  */
-/*                                                              */
-/* Requires SQL Server 2017+ (STRING_AGG in the Q1 view).        */
-/*==============================================================*/
-
-
-/*==============================================================*/
-/* Drop objects if they already exist (makes the script re-run)  */
-/*==============================================================*/
 IF OBJECT_ID('VW_WORLD_RECORDS_SUMMARY', 'V') IS NOT NULL
    DROP VIEW VW_WORLD_RECORDS_SUMMARY
 GO
@@ -55,25 +26,7 @@ IF OBJECT_ID('TRG_EVENT_PARTICIPANTS_UPD', 'TR') IS NOT NULL
    DROP TRIGGER TRG_EVENT_PARTICIPANTS_UPD
 GO
 
-
-/*==============================================================*/
-/* Q1 - View: world records per discipline-category              */
-/*                                                              */
-/* For every row in DISCIPLINE_CATEGORIES (LEFT JOINs, so pairs  */
-/* without records still appear):                                */
-/*   TIMES_BROKEN   - number of times the record was broken.     */
-/*                    A record counts as a "break" when its mark */
-/*                    is strictly better (lower) than the best   */
-/*                    mark among all records of an earlier date. */
-/*                    The first record has no earlier record, so */
-/*                    it is not counted; an equal mark is not    */
-/*                    strictly lower, so it is not counted.      */
-/*                    Several holders tied in the same event     */
-/*                    count as one break (COUNT DISTINCT event). */
-/*   CURRENT_RECORD - TimeMark of the current record             */
-/*                    (IsCurrent = 1).                           */
-/*   RECORD_HOLDERS - name(s) of the current holder(s).          */
-/*==============================================================*/
+-- Question 1
 CREATE VIEW VW_WORLD_RECORDS_SUMMARY
 AS
 WITH WR AS (
@@ -138,18 +91,7 @@ FROM DISCIPLINE_CATEGORIES dc
      LEFT JOIN HOLDERS h   ON h.CATEGORYID   = dc.CATEGORYID AND h.DISCIPLINESID   = dc.DISCIPLINESID
 GO
 
-
-/*==============================================================*/
-/* Q2 - Stored procedure: finishing positions                    */
-/*                                                              */
-/* Every participant with a TimeMark and no FinishingPosition    */
-/* gets a position within their event. RANK() gives the best     */
-/* (lowest) time position 1, and equal times share a position    */
-/* with gaps after them (1, 2, 2, 4).                            */
-/* The ranking covers every participant of the event that has a  */
-/* TimeMark, so positions stay consistent with any that were     */
-/* already filled in. Only the rows missing a position change.   */
-/*==============================================================*/
+-- Question 2
 CREATE PROCEDURE SP_UPDATE_FINISHING_POSITIONS
 AS
 BEGIN
@@ -157,7 +99,6 @@ BEGIN
 
    DECLARE @Updated int;
 
-   -- Counted first: the INSTEAD OF UPDATE trigger (Q6) runs during the UPDATE
    SELECT @Updated = COUNT(*)
    FROM EVENT__PARTICIPANTS
    WHERE TIMEMARK IS NOT NULL
@@ -184,31 +125,7 @@ BEGIN
 END
 GO
 
-
-/*==============================================================*/
-/* Q3 - Stored procedure: populate / update WORLD_RECORDS        */
-/*                                                              */
-/* Events are processed in chronological order (Date, then       */
-/* EventID to break ties). For each event that has at least one  */
-/* TimeMark:                                                     */
-/*   - read the current record(s) of the event's                 */
-/*     discipline-category (IsCurrent = 1): mark, and the        */
-/*     date/event of the most recent current record;             */
-/*   - skip the event unless it took place after that record;    */
-/*   - best mark better than the record -> IsCurrent = 0 on the  */
-/*     current record(s) and insert the new record;              */
-/*   - best mark equal to the record    -> insert a new current  */
-/*     record and keep the existing one(s);                      */
-/*   - worse mark                       -> nothing.              */
-/* When several athletes share the best mark of the event, each  */
-/* of them gets a record row.                                    */
-/* Extra: if a discipline-category has no current record (Note 1 */
-/* says this does not happen), the best mark of its first event  */
-/* becomes the first record.                                     */
-/* The procedure can be re-run safely: events already processed  */
-/* are never newer than the current record, and the same         */
-/* (EventID, RegistrationID) pair is never inserted twice.       */
-/*==============================================================*/
+-- Question 3
 CREATE PROCEDURE SP_UPDATE_WORLD_RECORDS
 AS
 BEGIN
@@ -252,7 +169,6 @@ BEGIN
          SELECT @RecordMark = NULL, @RecordDate = NULL, @RecordEventID = NULL,
                 @InsertRecord = 0;
 
-         -- Current record mark of this discipline-category
          SELECT @RecordMark = MIN(ep.TIMEMARK)
          FROM WORLD_RECORDS wr
               JOIN EVENT__PARTICIPANTS ep
@@ -263,7 +179,6 @@ BEGIN
            AND e.CATEGORYID    = @CategoryID
            AND e.DISCIPLINESID = @DisciplineID;
 
-         -- Most recent event holding a current record
          SELECT TOP (1)
                 @RecordDate    = e.[DATE],
                 @RecordEventID = e.EVENTID
@@ -276,7 +191,7 @@ BEGIN
 
          IF @RecordMark IS NULL
          BEGIN
-            -- No current record yet: this event sets the first one
+
             SET @InsertRecord = 1;
             SET @FirstRecords = @FirstRecords + 1;
          END
@@ -285,7 +200,7 @@ BEGIN
          BEGIN
             IF @BestMark < @RecordMark
             BEGIN
-               -- a) Better mark: retire the current record(s)
+
                UPDATE wr
                   SET ISCURRENT = 0
                FROM WORLD_RECORDS wr
@@ -299,7 +214,7 @@ BEGIN
             END
             ELSE IF @BestMark = @RecordMark
             BEGIN
-               -- b) Equal mark: keep the existing record(s)
+
                SET @InsertRecord = 1;
                SET @Equalled = @Equalled + 1;
             END
@@ -349,17 +264,7 @@ BEGIN
 END
 GO
 
-
-/*==============================================================*/
-/* Q4 - TRAINED_BY: an athlete cannot be their own coach         */
-/*                                                              */
-/* AFTER triggers. HISTORYID is an IDENTITY, so it cannot change */
-/* in an UPDATE and the inserted/deleted rows match on it:       */
-/*   INSERT -> delete only the invalid rows that were inserted;  */
-/*   UPDATE -> restore only the invalid rows to their old values.*/
-/* TRIGGER_NESTLEVEL guard: the restoring UPDATE does not fire   */
-/* this trigger again, even with RECURSIVE_TRIGGERS ON.          */
-/*==============================================================*/
+-- Question 4
 CREATE TRIGGER TRG_TRAINED_BY_INS
 ON TRAINED_BY
 AFTER INSERT
@@ -423,17 +328,7 @@ BEGIN
 END
 GO
 
-
-/*==============================================================*/
-/* Q5 - ATHLETES_DISCIPLINES_REGISTRATION:                       */
-/*      athlete sex must equal category sex                      */
-/*                                                              */
-/* Same approach as Q4. REGISTRATIONID is an IDENTITY, so the    */
-/* rows match on it. AFTER triggers also keep explicit           */
-/* REGISTRATIONID values working under SET IDENTITY_INSERT ON.   */
-/* The foreign keys have already been checked when these         */
-/* triggers run, so the athlete and the category both exist.     */
-/*==============================================================*/
+-- Question 5
 CREATE TRIGGER TRG_REGISTRATION_SEX_INS
 ON ATHLETES_DISCIPLINES_REGISTRATION
 AFTER INSERT
@@ -497,7 +392,7 @@ BEGIN
 
    IF @Rejected > 0
    BEGIN
-      -- Restore the invalid rows to their old values
+
       UPDATE r
          SET EDITIONID     = d.EDITIONID,
              ATHLETEID     = d.ATHLETEID,
@@ -514,31 +409,7 @@ BEGIN
 END
 GO
 
-
-/*==============================================================*/
-/* Q6 - EVENT__PARTICIPANTS: the registration must have the same */
-/*      edition, category and discipline as the event            */
-/*                                                              */
-/* INSTEAD OF triggers. The primary key (EVENTID,                */
-/* REGISTRATIONID) is exactly what this rule checks, so an       */
-/* UPDATE can change it, and inserted/deleted cannot simply be   */
-/* matched on the key.                                           */
-/*                                                              */
-/* INSERT: only the consistent rows are inserted.                */
-/*                                                              */
-/* UPDATE: each new row (inserted) is paired with its old row    */
-/* (deleted). The pair must agree on every column the statement  */
-/* did not change, and ROW_NUMBER breaks the remaining ties. In  */
-/* practice:                                                     */
-/*  - SET EVENTID = ...        -> pairs on REGISTRATIONID (+...) */
-/*  - SET REGISTRATIONID = ... -> pairs on EVENTID (+...)        */
-/*  - key not changed          -> pairs on the primary key       */
-/* The rule is checked only when EVENTID or REGISTRATIONID is    */
-/* changed: if neither changes, the consistency cannot change.   */
-/* Only the valid pairs are applied to the table.                */
-/* Rows whose event or registration does not exist are also      */
-/* rejected.                                                     */
-/*==============================================================*/
+-- Question 6
 CREATE TRIGGER TRG_EVENT_PARTICIPANTS_INS
 ON EVENT__PARTICIPANTS
 INSTEAD OF INSERT
@@ -587,7 +458,6 @@ BEGIN
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
 
-   -- Which columns appear in the SET clause
    DECLARE @uE bit = 0, @uR bit = 0, @uL bit = 0, @uT bit = 0, @uF bit = 0, @uB bit = 0;
    IF UPDATE(EVENTID)           SET @uE = 1;
    IF UPDATE(REGISTRATIONID)    SET @uR = 1;
@@ -608,7 +478,6 @@ BEGIN
       IS_VALID           bit           NOT NULL DEFAULT 0
    );
 
-   -- Pair each old row with its new row (see header comment)
    ;WITH D AS (
       SELECT d.*,
              ROW_NUMBER() OVER (
@@ -653,7 +522,7 @@ BEGIN
 
    IF @uE = 0 AND @uR = 0
    BEGIN
-      -- Key unchanged: consistency cannot change, every row is valid
+
       UPDATE @Pairs SET IS_VALID = 1;
 
       UPDATE ep
@@ -671,7 +540,7 @@ BEGIN
    END
    ELSE
    BEGIN
-      -- Key changed: validate the new (event, registration) pair
+
       UPDATE p
          SET IS_VALID = 1
       FROM @Pairs p
