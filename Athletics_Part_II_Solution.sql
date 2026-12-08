@@ -58,7 +58,8 @@ BROKEN AS (
                        FROM WR prev
                        WHERE prev.CATEGORYID    = w.CATEGORYID
                          AND prev.DISCIPLINESID = w.DISCIPLINESID
-                         AND prev.EVENT_DATE    < w.EVENT_DATE)
+                         AND (prev.EVENT_DATE < w.EVENT_DATE
+                              OR (prev.EVENT_DATE = w.EVENT_DATE AND prev.EVENTID < w.EVENTID)))
    GROUP BY w.CATEGORYID, w.DISCIPLINESID
 ),
 CUR AS (
@@ -70,13 +71,19 @@ CUR AS (
    GROUP BY CATEGORYID, DISCIPLINESID
 ),
 HOLDERS AS (
-   SELECT h.CATEGORYID,
-          h.DISCIPLINESID,
-          STRING_AGG(h.PERSONNAME, ', ') WITHIN GROUP (ORDER BY h.PERSONNAME) AS RECORD_HOLDERS
-   FROM (SELECT DISTINCT CATEGORYID, DISCIPLINESID, ATHLETEID, PERSONNAME
-         FROM WR
-         WHERE ISCURRENT = 1) h
-   GROUP BY h.CATEGORYID, h.DISCIPLINESID
+   SELECT g.CATEGORYID,
+          g.DISCIPLINESID,
+          STUFF((SELECT ', ' + h.PERSONNAME
+                 FROM (SELECT DISTINCT CATEGORYID, DISCIPLINESID, ATHLETEID, PERSONNAME
+                       FROM WR
+                       WHERE ISCURRENT = 1) h
+                 WHERE h.CATEGORYID    = g.CATEGORYID
+                   AND h.DISCIPLINESID = g.DISCIPLINESID
+                 ORDER BY h.PERSONNAME
+                 FOR XML PATH(''), TYPE).value('.', 'varchar(max)'), 1, 2, '') AS RECORD_HOLDERS
+   FROM WR g
+   WHERE g.ISCURRENT = 1
+   GROUP BY g.CATEGORYID, g.DISCIPLINESID
 )
 SELECT d.DISCIPLINENAME                                       AS DISCIPLINE_NAME,
        ISNULL(c.AGEGROUP + ' - ', '') + c.SEX                 AS CATEGORY_NAME,
@@ -272,7 +279,7 @@ AS
 BEGIN
    SET NOCOUNT ON;
 
-   DECLARE @Total int, @Rejected int, @Sev int;
+   DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
@@ -286,9 +293,8 @@ BEGIN
            JOIN inserted i ON i.HISTORYID = tb.HISTORYID
       WHERE i.ATHLETEID = i.COACHID;
 
-      SET @Sev = CASE WHEN @Rejected = @Total THEN 16 ELSE 10 END;
       RAISERROR('TRAINED_BY: %d of %d row(s) rejected - an athlete cannot be their own coach.',
-                @Sev, 1, @Rejected, @Total);
+                10, 1, @Rejected, @Total);
    END
 END
 GO
@@ -302,7 +308,7 @@ BEGIN
 
    IF TRIGGER_NESTLEVEL(@@PROCID) > 1 RETURN;
 
-   DECLARE @Total int, @Rejected int, @Sev int;
+   DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
@@ -321,9 +327,8 @@ BEGIN
            JOIN deleted  d ON d.HISTORYID = i.HISTORYID
       WHERE i.ATHLETEID = i.COACHID;
 
-      SET @Sev = CASE WHEN @Rejected = @Total THEN 16 ELSE 10 END;
       RAISERROR('TRAINED_BY: %d of %d row(s) not updated - an athlete cannot be their own coach.',
-                @Sev, 1, @Rejected, @Total);
+                10, 1, @Rejected, @Total);
    END
 END
 GO
@@ -331,37 +336,34 @@ GO
 -- Question 5
 CREATE TRIGGER TRG_REGISTRATION_SEX_INS
 ON ATHLETES_DISCIPLINES_REGISTRATION
-AFTER INSERT
+INSTEAD OF INSERT
 AS
 BEGIN
    SET NOCOUNT ON;
 
-   DECLARE @Total int, @Rejected int, @Sev int;
+   DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
 
-   DECLARE @Invalid TABLE (REGISTRATIONID numeric(18,0) PRIMARY KEY);
-
-   INSERT INTO @Invalid (REGISTRATIONID)
-   SELECT i.REGISTRATIONID
+   SELECT @Rejected = COUNT(*)
    FROM inserted i
         JOIN ATHLETES   a ON a.PERSONID   = i.ATHLETEID
         JOIN CATEGORIES c ON c.CATEGORYID = i.CATEGORYID
    WHERE a.SEX <> c.SEX;
 
-   SET @Rejected = @@ROWCOUNT;
+   INSERT INTO ATHLETES_DISCIPLINES_REGISTRATION (EDITIONID, ATHLETEID, CATEGORYID, DISCIPLINESID)
+   SELECT i.EDITIONID, i.ATHLETEID, i.CATEGORYID, i.DISCIPLINESID
+   FROM inserted i
+        LEFT JOIN ATHLETES   a ON a.PERSONID   = i.ATHLETEID
+        LEFT JOIN CATEGORIES c ON c.CATEGORYID = i.CATEGORYID
+   WHERE a.SEX IS NULL
+      OR c.SEX IS NULL
+      OR a.SEX = c.SEX;
 
    IF @Rejected > 0
-   BEGIN
-      DELETE r
-      FROM ATHLETES_DISCIPLINES_REGISTRATION r
-           JOIN @Invalid x ON x.REGISTRATIONID = r.REGISTRATIONID;
-
-      SET @Sev = CASE WHEN @Rejected = @Total THEN 16 ELSE 10 END;
       RAISERROR('ATHLETES_DISCIPLINES_REGISTRATION: %d of %d row(s) rejected - athlete sex differs from category sex.',
-                @Sev, 1, @Rejected, @Total);
-   END
+                10, 1, @Rejected, @Total);
 END
 GO
 
@@ -374,7 +376,7 @@ BEGIN
 
    IF TRIGGER_NESTLEVEL(@@PROCID) > 1 RETURN;
 
-   DECLARE @Total int, @Rejected int, @Sev int;
+   DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
@@ -402,9 +404,8 @@ BEGIN
            JOIN @Invalid x ON x.REGISTRATIONID = r.REGISTRATIONID
            JOIN deleted  d ON d.REGISTRATIONID = r.REGISTRATIONID;
 
-      SET @Sev = CASE WHEN @Rejected = @Total THEN 16 ELSE 10 END;
       RAISERROR('ATHLETES_DISCIPLINES_REGISTRATION: %d of %d row(s) not updated - athlete sex differs from category sex.',
-                @Sev, 1, @Rejected, @Total);
+                10, 1, @Rejected, @Total);
    END
 END
 GO
@@ -417,7 +418,7 @@ AS
 BEGIN
    SET NOCOUNT ON;
 
-   DECLARE @Total int, @Accepted int, @Rejected int, @Sev int;
+   DECLARE @Total int, @Accepted int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
@@ -439,9 +440,8 @@ BEGIN
 
    IF @Rejected > 0
    BEGIN
-      SET @Sev = CASE WHEN @Accepted = 0 THEN 16 ELSE 10 END;
       RAISERROR('EVENT__PARTICIPANTS: %d of %d row(s) rejected - registration edition/category/discipline differs from the event.',
-                @Sev, 1, @Rejected, @Total);
+                10, 1, @Rejected, @Total);
    END
 END
 GO
@@ -453,7 +453,7 @@ AS
 BEGIN
    SET NOCOUNT ON;
 
-   DECLARE @Total int, @Accepted int, @Rejected int, @Sev int;
+   DECLARE @Total int, @Accepted int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
@@ -572,9 +572,8 @@ BEGIN
 
    IF @Rejected > 0
    BEGIN
-      SET @Sev = CASE WHEN @Accepted = 0 THEN 16 ELSE 10 END;
       RAISERROR('EVENT__PARTICIPANTS: %d of %d row(s) not updated - registration edition/category/discipline differs from the event.',
-                @Sev, 1, @Rejected, @Total);
+                10, 1, @Rejected, @Total);
    END
 END
 GO
