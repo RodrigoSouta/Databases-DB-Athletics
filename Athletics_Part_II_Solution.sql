@@ -198,7 +198,6 @@ BEGIN
 
          IF @RecordMark IS NULL
          BEGIN
-
             SET @InsertRecord = 1;
             SET @FirstRecords = @FirstRecords + 1;
          END
@@ -207,7 +206,6 @@ BEGIN
          BEGIN
             IF @BestMark < @RecordMark
             BEGIN
-
                UPDATE wr
                   SET ISCURRENT = 0
                FROM WORLD_RECORDS wr
@@ -221,7 +219,6 @@ BEGIN
             END
             ELSE IF @BestMark = @RecordMark
             BEGIN
-
                SET @InsertRecord = 1;
                SET @Equalled = @Equalled + 1;
             END
@@ -274,7 +271,7 @@ GO
 -- Question 4
 CREATE TRIGGER TRG_TRAINED_BY_INS
 ON TRAINED_BY
-AFTER INSERT
+INSTEAD OF INSERT
 AS
 BEGIN
    SET NOCOUNT ON;
@@ -286,16 +283,14 @@ BEGIN
 
    SELECT @Rejected = COUNT(*) FROM inserted WHERE ATHLETEID = COACHID;
 
-   IF @Rejected > 0
-   BEGIN
-      DELETE tb
-      FROM TRAINED_BY tb
-           JOIN inserted i ON i.HISTORYID = tb.HISTORYID
-      WHERE i.ATHLETEID = i.COACHID;
+   INSERT INTO TRAINED_BY (ATHLETEID, COACHID, STARTDATE, ENDDATE)
+   SELECT ATHLETEID, COACHID, STARTDATE, ENDDATE
+   FROM inserted
+   WHERE ATHLETEID <> COACHID;
 
+   IF @Rejected > 0
       RAISERROR('TRAINED_BY: %d of %d row(s) rejected - an athlete cannot be their own coach.',
                 10, 1, @Rejected, @Total);
-   END
 END
 GO
 
@@ -394,7 +389,6 @@ BEGIN
 
    IF @Rejected > 0
    BEGIN
-
       UPDATE r
          SET EDITIONID     = d.EDITIONID,
              ATHLETEID     = d.ATHLETEID,
@@ -418,31 +412,38 @@ AS
 BEGIN
    SET NOCOUNT ON;
 
-   DECLARE @Total int, @Accepted int, @Rejected int;
+   DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
 
-   INSERT INTO EVENT__PARTICIPANTS
-          (EVENTID, REGISTRATIONID, LANENUMBER, TIMEMARK, FINISHINGPOSITION, BIBNUMBER)
-   SELECT i.EVENTID, i.REGISTRATIONID, i.LANENUMBER, i.TIMEMARK, i.FINISHINGPOSITION, i.BIBNUMBER
+   SELECT @Rejected = COUNT(*)
    FROM inserted i
         JOIN EVENTS e
              ON e.EVENTID = i.EVENTID
         JOIN ATHLETES_DISCIPLINES_REGISTRATION r
              ON r.REGISTRATIONID = i.REGISTRATIONID
-   WHERE r.EDITIONID     = e.EDITIONID
-     AND r.CATEGORYID    = e.CATEGORYID
-     AND r.DISCIPLINESID = e.DISCIPLINESID;
+   WHERE r.EDITIONID     <> e.EDITIONID
+      OR r.CATEGORYID    <> e.CATEGORYID
+      OR r.DISCIPLINESID <> e.DISCIPLINESID;
 
-   SET @Accepted = @@ROWCOUNT;
-   SET @Rejected = @Total - @Accepted;
+   INSERT INTO EVENT__PARTICIPANTS
+          (EVENTID, REGISTRATIONID, LANENUMBER, TIMEMARK, FINISHINGPOSITION, BIBNUMBER)
+   SELECT i.EVENTID, i.REGISTRATIONID, i.LANENUMBER, i.TIMEMARK, i.FINISHINGPOSITION, i.BIBNUMBER
+   FROM inserted i
+        LEFT JOIN EVENTS e
+             ON e.EVENTID = i.EVENTID
+        LEFT JOIN ATHLETES_DISCIPLINES_REGISTRATION r
+             ON r.REGISTRATIONID = i.REGISTRATIONID
+   WHERE e.EVENTID IS NULL
+      OR r.REGISTRATIONID IS NULL
+      OR (    r.EDITIONID     = e.EDITIONID
+          AND r.CATEGORYID    = e.CATEGORYID
+          AND r.DISCIPLINESID = e.DISCIPLINESID);
 
    IF @Rejected > 0
-   BEGIN
       RAISERROR('EVENT__PARTICIPANTS: %d of %d row(s) rejected - registration edition/category/discipline differs from the event.',
                 10, 1, @Rejected, @Total);
-   END
 END
 GO
 
@@ -453,10 +454,24 @@ AS
 BEGIN
    SET NOCOUNT ON;
 
-   DECLARE @Total int, @Accepted int, @Rejected int;
+   DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
+
+   IF NOT UPDATE(EVENTID) AND NOT UPDATE(REGISTRATIONID)
+   BEGIN
+      UPDATE ep
+         SET LANENUMBER        = i.LANENUMBER,
+             TIMEMARK          = i.TIMEMARK,
+             FINISHINGPOSITION = i.FINISHINGPOSITION,
+             BIBNUMBER         = i.BIBNUMBER
+      FROM EVENT__PARTICIPANTS ep
+           JOIN inserted i
+                ON  i.EVENTID        = ep.EVENTID
+                AND i.REGISTRATIONID = ep.REGISTRATIONID;
+      RETURN;
+   END
 
    DECLARE @uE bit = 0, @uR bit = 0, @uL bit = 0, @uT bit = 0, @uF bit = 0, @uB bit = 0;
    IF UPDATE(EVENTID)           SET @uE = 1;
@@ -520,60 +535,36 @@ BEGIN
           AND (@uB = 1 OR I.BIBNUMBER         = D.BIBNUMBER
                        OR (I.BIBNUMBER         IS NULL AND D.BIBNUMBER         IS NULL));
 
-   IF @uE = 0 AND @uR = 0
-   BEGIN
+   UPDATE p
+      SET IS_VALID = 1
+   FROM @Pairs p
+        LEFT JOIN EVENTS e
+             ON e.EVENTID = p.EVENTID
+        LEFT JOIN ATHLETES_DISCIPLINES_REGISTRATION r
+             ON r.REGISTRATIONID = p.REGISTRATIONID
+   WHERE e.EVENTID IS NULL
+      OR r.REGISTRATIONID IS NULL
+      OR (    r.EDITIONID     = e.EDITIONID
+          AND r.CATEGORYID    = e.CATEGORYID
+          AND r.DISCIPLINESID = e.DISCIPLINESID);
 
-      UPDATE @Pairs SET IS_VALID = 1;
+   SELECT @Rejected = @Total - COUNT(*) FROM @Pairs WHERE IS_VALID = 1;
 
-      UPDATE ep
-         SET LANENUMBER        = p.LANENUMBER,
-             TIMEMARK          = p.TIMEMARK,
-             FINISHINGPOSITION = p.FINISHINGPOSITION,
-             BIBNUMBER         = p.BIBNUMBER
-      FROM EVENT__PARTICIPANTS ep
-           JOIN @Pairs p
-                ON  p.OLD_EVENTID        = ep.EVENTID
-                AND p.OLD_REGISTRATIONID = ep.REGISTRATIONID
-      WHERE p.IS_VALID = 1;
-
-      SET @Accepted = @@ROWCOUNT;
-   END
-   ELSE
-   BEGIN
-
-      UPDATE p
-         SET IS_VALID = 1
-      FROM @Pairs p
-           JOIN EVENTS e
-                ON e.EVENTID = p.EVENTID
-           JOIN ATHLETES_DISCIPLINES_REGISTRATION r
-                ON r.REGISTRATIONID = p.REGISTRATIONID
-      WHERE r.EDITIONID     = e.EDITIONID
-        AND r.CATEGORYID    = e.CATEGORYID
-        AND r.DISCIPLINESID = e.DISCIPLINESID;
-
-      UPDATE ep
-         SET EVENTID           = p.EVENTID,
-             REGISTRATIONID    = p.REGISTRATIONID,
-             LANENUMBER        = p.LANENUMBER,
-             TIMEMARK          = p.TIMEMARK,
-             FINISHINGPOSITION = p.FINISHINGPOSITION,
-             BIBNUMBER         = p.BIBNUMBER
-      FROM EVENT__PARTICIPANTS ep
-           JOIN @Pairs p
-                ON  p.OLD_EVENTID        = ep.EVENTID
-                AND p.OLD_REGISTRATIONID = ep.REGISTRATIONID
-      WHERE p.IS_VALID = 1;
-
-      SET @Accepted = @@ROWCOUNT;
-   END
-
-   SET @Rejected = @Total - @Accepted;
+   UPDATE ep
+      SET EVENTID           = p.EVENTID,
+          REGISTRATIONID    = p.REGISTRATIONID,
+          LANENUMBER        = p.LANENUMBER,
+          TIMEMARK          = p.TIMEMARK,
+          FINISHINGPOSITION = p.FINISHINGPOSITION,
+          BIBNUMBER         = p.BIBNUMBER
+   FROM EVENT__PARTICIPANTS ep
+        JOIN @Pairs p
+             ON  p.OLD_EVENTID        = ep.EVENTID
+             AND p.OLD_REGISTRATIONID = ep.REGISTRATIONID
+   WHERE p.IS_VALID = 1;
 
    IF @Rejected > 0
-   BEGIN
       RAISERROR('EVENT__PARTICIPANTS: %d of %d row(s) not updated - registration edition/category/discipline differs from the event.',
                 10, 1, @Rejected, @Total);
-   END
 END
 GO
