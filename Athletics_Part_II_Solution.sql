@@ -27,7 +27,7 @@ IF OBJECT_ID('TRG_EVENT_PARTICIPANTS_UPD', 'TR') IS NOT NULL
 GO
 
 -- Question 1
-CREATE VIEW VW_WORLD_RECORDS_SUMMARY
+CREATE OR ALTER VIEW VW_WORLD_RECORDS_SUMMARY
 AS
 WITH WR AS (
    SELECT e.CATEGORYID,
@@ -48,18 +48,29 @@ WITH WR AS (
              ON  r.REGISTRATIONID = wr.REGISTRATIONID
         JOIN PERSONS p
              ON  p.PERSONID = r.ATHLETEID
+   WHERE ep.TIMEMARK IS NOT NULL
 ),
 BROKEN AS (
    SELECT w.CATEGORYID,
           w.DISCIPLINESID,
           COUNT(DISTINCT w.EVENTID) AS TIMES_BROKEN
    FROM WR w
-   WHERE w.TIMEMARK < (SELECT MIN(prev.TIMEMARK)
-                       FROM WR prev
-                       WHERE prev.CATEGORYID    = w.CATEGORYID
-                         AND prev.DISCIPLINESID = w.DISCIPLINESID
-                         AND (prev.EVENT_DATE < w.EVENT_DATE
-                              OR (prev.EVENT_DATE = w.EVENT_DATE AND prev.EVENTID < w.EVENTID)))
+   WHERE EXISTS (
+            SELECT 1
+            FROM WR prev
+            WHERE prev.CATEGORYID    = w.CATEGORYID
+              AND prev.DISCIPLINESID = w.DISCIPLINESID
+              AND (prev.EVENT_DATE < w.EVENT_DATE
+                   OR (prev.EVENT_DATE = w.EVENT_DATE AND prev.EVENTID < w.EVENTID))
+         )
+     AND w.TIMEMARK < (
+            SELECT MIN(prev.TIMEMARK)
+            FROM WR prev
+            WHERE prev.CATEGORYID    = w.CATEGORYID
+              AND prev.DISCIPLINESID = w.DISCIPLINESID
+              AND (prev.EVENT_DATE < w.EVENT_DATE
+                   OR (prev.EVENT_DATE = w.EVENT_DATE AND prev.EVENTID < w.EVENTID))
+         )
    GROUP BY w.CATEGORYID, w.DISCIPLINESID
 ),
 CUR AS (
@@ -71,69 +82,91 @@ CUR AS (
    GROUP BY CATEGORYID, DISCIPLINESID
 ),
 HOLDERS AS (
-   SELECT g.CATEGORYID,
+   SELECT DISTINCT
+          g.CATEGORYID,
           g.DISCIPLINESID,
-          STUFF((SELECT ', ' + h.PERSONNAME
-                 FROM (SELECT DISTINCT CATEGORYID, DISCIPLINESID, ATHLETEID, PERSONNAME
-                       FROM WR
-                       WHERE ISCURRENT = 1) h
-                 WHERE h.CATEGORYID    = g.CATEGORYID
-                   AND h.DISCIPLINESID = g.DISCIPLINESID
-                 ORDER BY h.PERSONNAME
-                 FOR XML PATH(''), TYPE).value('.', 'varchar(max)'), 1, 2, '') AS RECORD_HOLDERS
+          STUFF((
+             SELECT ', ' + h.PERSONNAME
+             FROM (
+                SELECT DISTINCT
+                       CATEGORYID,
+                       DISCIPLINESID,
+                       ATHLETEID,
+                       PERSONNAME
+                FROM WR
+                WHERE ISCURRENT = 1
+             ) h
+             WHERE h.CATEGORYID    = g.CATEGORYID
+               AND h.DISCIPLINESID = g.DISCIPLINESID
+             ORDER BY h.PERSONNAME
+             FOR XML PATH(''), TYPE
+          ).value('./text()[1]', 'nvarchar(max)'), 1, 2, '') AS RECORD_HOLDERS
    FROM WR g
    WHERE g.ISCURRENT = 1
-   GROUP BY g.CATEGORYID, g.DISCIPLINESID
 )
-SELECT d.DISCIPLINENAME                                       AS DISCIPLINE_NAME,
-       ISNULL(c.AGEGROUP + ' - ', '') + c.SEX                 AS CATEGORY_NAME,
-       ISNULL(b.TIMES_BROKEN, 0)                              AS TIMES_BROKEN,
+SELECT d.DISCIPLINENAME                               AS DISCIPLINE_NAME,
+       ISNULL(c.AGEGROUP + ' - ', '') + c.SEX         AS CATEGORY_NAME,
+       ISNULL(b.TIMES_BROKEN, 0)                      AS TIMES_BROKEN,
        cur.CURRENT_RECORD,
        h.RECORD_HOLDERS
 FROM DISCIPLINE_CATEGORIES dc
-     JOIN DISCIPLINES d ON d.DISCIPLINESID = dc.DISCIPLINESID
-     JOIN CATEGORIES  c ON c.CATEGORYID    = dc.CATEGORYID
-     LEFT JOIN BROKEN  b   ON b.CATEGORYID   = dc.CATEGORYID AND b.DISCIPLINESID   = dc.DISCIPLINESID
-     LEFT JOIN CUR     cur ON cur.CATEGORYID = dc.CATEGORYID AND cur.DISCIPLINESID = dc.DISCIPLINESID
-     LEFT JOIN HOLDERS h   ON h.CATEGORYID   = dc.CATEGORYID AND h.DISCIPLINESID   = dc.DISCIPLINESID
+     JOIN DISCIPLINES d
+          ON  d.DISCIPLINESID = dc.DISCIPLINESID
+     JOIN CATEGORIES c
+          ON  c.CATEGORYID = dc.CATEGORYID
+     LEFT JOIN BROKEN b
+          ON  b.CATEGORYID    = dc.CATEGORYID
+          AND b.DISCIPLINESID = dc.DISCIPLINESID
+     LEFT JOIN CUR cur
+          ON  cur.CATEGORYID    = dc.CATEGORYID
+          AND cur.DISCIPLINESID = dc.DISCIPLINESID
+     LEFT JOIN HOLDERS h
+          ON  h.CATEGORYID    = dc.CATEGORYID
+          AND h.DISCIPLINESID = dc.DISCIPLINESID;
 GO
 
 -- Question 2
-CREATE PROCEDURE SP_UPDATE_FINISHING_POSITIONS
+CREATE OR ALTER PROCEDURE SP_UPDATE_FINISHING_POSITIONS
 AS
 BEGIN
    SET NOCOUNT ON;
 
-   DECLARE @Updated int;
+   BEGIN TRY
+      DECLARE @Updated int = 0;
 
-   SELECT @Updated = COUNT(*)
-   FROM EVENT__PARTICIPANTS
-   WHERE TIMEMARK IS NOT NULL
-     AND FINISHINGPOSITION IS NULL;
+      ;WITH RANKED AS (
+         SELECT EVENTID,
+                REGISTRATIONID,
+                RANK() OVER (
+                   PARTITION BY EVENTID
+                   ORDER BY TIMEMARK ASC
+                ) AS POS
+         FROM EVENT__PARTICIPANTS
+         WHERE TIMEMARK IS NOT NULL
+      )
+      UPDATE ep
+         SET FINISHINGPOSITION = rk.POS
+      FROM EVENT__PARTICIPANTS ep
+           JOIN RANKED rk
+                ON  rk.EVENTID        = ep.EVENTID
+                AND rk.REGISTRATIONID = ep.REGISTRATIONID
+      WHERE ep.TIMEMARK IS NOT NULL
+        AND ep.FINISHINGPOSITION IS NULL;
 
-   ;WITH RANKED AS (
-      SELECT EVENTID,
-             REGISTRATIONID,
-             RANK() OVER (PARTITION BY EVENTID ORDER BY TIMEMARK ASC) AS POS
-      FROM EVENT__PARTICIPANTS
-      WHERE TIMEMARK IS NOT NULL
-   )
-   UPDATE ep
-      SET FINISHINGPOSITION = rk.POS
-   FROM EVENT__PARTICIPANTS ep
-        JOIN RANKED rk
-             ON  rk.EVENTID        = ep.EVENTID
-             AND rk.REGISTRATIONID = ep.REGISTRATIONID
-   WHERE ep.TIMEMARK IS NOT NULL
-     AND ep.FINISHINGPOSITION IS NULL;
+      SET @Updated = @@ROWCOUNT;
 
-   PRINT 'SP_UPDATE_FINISHING_POSITIONS: ' + CAST(@Updated AS varchar(10))
-         + ' participant(s) updated.';
-END
+      PRINT 'SP_UPDATE_FINISHING_POSITIONS: ' + CAST(@Updated AS varchar(10))
+            + ' participant(s) updated.';
+   END TRY
+   BEGIN CATCH
+      DECLARE @ErrMsg nvarchar(4000) = ERROR_MESSAGE();
+      RAISERROR('SP_UPDATE_FINISHING_POSITIONS failed: %s', 16, 1, @ErrMsg);
+   END CATCH
+END;
 GO
 
 -- Question 3
-CREATE PROCEDURE SP_UPDATE_WORLD_RECORDS
+CREATE OR ALTER PROCEDURE SP_UPDATE_WORLD_RECORDS
 AS
 BEGIN
    SET NOCOUNT ON;
@@ -162,10 +195,11 @@ BEGIN
                 e.DISCIPLINESID,
                 MIN(ep.TIMEMARK) AS BEST_MARK
          FROM EVENTS e
-              JOIN EVENT__PARTICIPANTS ep ON ep.EVENTID = e.EVENTID
+              JOIN EVENT__PARTICIPANTS ep
+                   ON ep.EVENTID = e.EVENTID
          WHERE ep.TIMEMARK IS NOT NULL
          GROUP BY e.EVENTID, e.[DATE], e.CATEGORYID, e.DISCIPLINESID
-         ORDER BY e.[DATE], e.EVENTID;
+         ORDER BY e.[DATE] ASC, e.EVENTID ASC;
 
       OPEN event_cursor;
       FETCH NEXT FROM event_cursor
@@ -173,15 +207,18 @@ BEGIN
 
       WHILE @@FETCH_STATUS = 0
       BEGIN
-         SELECT @RecordMark = NULL, @RecordDate = NULL, @RecordEventID = NULL,
-                @InsertRecord = 0;
+         SELECT @RecordMark    = NULL,
+                @RecordDate    = NULL,
+                @RecordEventID = NULL,
+                @InsertRecord  = 0;
 
          SELECT @RecordMark = MIN(ep.TIMEMARK)
          FROM WORLD_RECORDS wr
               JOIN EVENT__PARTICIPANTS ep
                    ON  ep.EVENTID        = wr.EVENTID
                    AND ep.REGISTRATIONID = wr.REGISTRATIONID
-              JOIN EVENTS e ON e.EVENTID = wr.EVENTID
+              JOIN EVENTS e
+                   ON e.EVENTID = wr.EVENTID
          WHERE wr.ISCURRENT    = 1
            AND e.CATEGORYID    = @CategoryID
            AND e.DISCIPLINESID = @DisciplineID;
@@ -190,11 +227,12 @@ BEGIN
                 @RecordDate    = e.[DATE],
                 @RecordEventID = e.EVENTID
          FROM WORLD_RECORDS wr
-              JOIN EVENTS e ON e.EVENTID = wr.EVENTID
+              JOIN EVENTS e
+                   ON e.EVENTID = wr.EVENTID
          WHERE wr.ISCURRENT    = 1
            AND e.CATEGORYID    = @CategoryID
            AND e.DISCIPLINESID = @DisciplineID
-         ORDER BY e.[DATE] DESC, e.EVENTID DESC;
+         ORDER BY e.[DATE] ASC, e.EVENTID ASC;
 
          IF @RecordMark IS NULL
          BEGIN
@@ -209,7 +247,8 @@ BEGIN
                UPDATE wr
                   SET ISCURRENT = 0
                FROM WORLD_RECORDS wr
-                    JOIN EVENTS e ON e.EVENTID = wr.EVENTID
+                    JOIN EVENTS e
+                         ON e.EVENTID = wr.EVENTID
                WHERE wr.ISCURRENT    = 1
                  AND e.CATEGORYID    = @CategoryID
                  AND e.DISCIPLINESID = @DisciplineID;
@@ -227,14 +266,18 @@ BEGIN
          IF @InsertRecord = 1
          BEGIN
             INSERT INTO WORLD_RECORDS (EVENTID, REGISTRATIONID, ISCURRENT)
-            SELECT ep.EVENTID, ep.REGISTRATIONID, 1
+            SELECT ep.EVENTID,
+                   ep.REGISTRATIONID,
+                   1
             FROM EVENT__PARTICIPANTS ep
             WHERE ep.EVENTID  = @EventID
               AND ep.TIMEMARK = @BestMark
-              AND NOT EXISTS (SELECT 1
-                              FROM WORLD_RECORDS x
-                              WHERE x.EVENTID        = ep.EVENTID
-                                AND x.REGISTRATIONID = ep.REGISTRATIONID);
+              AND NOT EXISTS (
+                 SELECT 1
+                 FROM WORLD_RECORDS x
+                 WHERE x.EVENTID        = ep.EVENTID
+                   AND x.REGISTRATIONID = ep.REGISTRATIONID
+              );
          END
 
          FETCH NEXT FROM event_cursor
@@ -252,11 +295,9 @@ BEGIN
    END TRY
    BEGIN CATCH
       IF CURSOR_STATUS('local', 'event_cursor') >= 0
-      BEGIN
          CLOSE event_cursor;
-         DEALLOCATE event_cursor;
-      END
-      ELSE IF CURSOR_STATUS('local', 'event_cursor') = -1
+
+      IF CURSOR_STATUS('local', 'event_cursor') IN (0, 1)
          DEALLOCATE event_cursor;
 
       IF @@TRANCOUNT > 0
@@ -265,11 +306,11 @@ BEGIN
       SET @ErrMsg = 'SP_UPDATE_WORLD_RECORDS failed: ' + ERROR_MESSAGE();
       RAISERROR(@ErrMsg, 16, 1);
    END CATCH
-END
+END;
 GO
 
 -- Question 4
-CREATE TRIGGER TRG_TRAINED_BY_INS
+CREATE OR ALTER TRIGGER TRG_TRAINED_BY_INS
 ON TRAINED_BY
 INSTEAD OF INSERT
 AS
@@ -281,55 +322,60 @@ BEGIN
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
 
-   SELECT @Rejected = COUNT(*) FROM inserted WHERE ATHLETEID = COACHID;
+   SELECT @Rejected = COUNT(*)
+   FROM inserted
+   WHERE ATHLETEID = COACHID;
 
    INSERT INTO TRAINED_BY (ATHLETEID, COACHID, STARTDATE, ENDDATE)
    SELECT ATHLETEID, COACHID, STARTDATE, ENDDATE
    FROM inserted
-   WHERE ATHLETEID <> COACHID;
+   WHERE ATHLETEID IS NULL
+      OR COACHID IS NULL
+      OR ATHLETEID <> COACHID;
 
    IF @Rejected > 0
       RAISERROR('TRAINED_BY: %d of %d row(s) rejected - an athlete cannot be their own coach.',
-                10, 1, @Rejected, @Total);
-END
+                16, 1, @Rejected, @Total);
+END;
 GO
 
-CREATE TRIGGER TRG_TRAINED_BY_UPD
+CREATE OR ALTER TRIGGER TRG_TRAINED_BY_UPD
 ON TRAINED_BY
-AFTER UPDATE
+INSTEAD OF UPDATE
 AS
 BEGIN
    SET NOCOUNT ON;
-
-   IF TRIGGER_NESTLEVEL(@@PROCID) > 1 RETURN;
 
    DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
 
-   SELECT @Rejected = COUNT(*) FROM inserted WHERE ATHLETEID = COACHID;
+   -- Match updated rows using HISTORYID (requires single-row or identifiable key mapping)
+   SELECT @Rejected = COUNT(*)
+   FROM inserted i
+   WHERE i.ATHLETEID = i.COACHID;
+
+   UPDATE tb
+      SET ATHLETEID = i.ATHLETEID,
+          COACHID   = i.COACHID,
+          STARTDATE = i.STARTDATE,
+          ENDDATE   = i.ENDDATE
+   FROM TRAINED_BY tb
+        JOIN inserted i
+             ON i.HISTORYID = tb.HISTORYID
+   WHERE i.ATHLETEID IS NULL
+      OR i.COACHID IS NULL
+      OR i.ATHLETEID <> i.COACHID;
 
    IF @Rejected > 0
-   BEGIN
-      UPDATE tb
-         SET ATHLETEID = d.ATHLETEID,
-             COACHID   = d.COACHID,
-             STARTDATE = d.STARTDATE,
-             ENDDATE   = d.ENDDATE
-      FROM TRAINED_BY tb
-           JOIN inserted i ON i.HISTORYID = tb.HISTORYID
-           JOIN deleted  d ON d.HISTORYID = i.HISTORYID
-      WHERE i.ATHLETEID = i.COACHID;
-
-      RAISERROR('TRAINED_BY: %d of %d row(s) not updated - an athlete cannot be their own coach.',
-                10, 1, @Rejected, @Total);
-   END
-END
+      RAISERROR('TRAINED_BY: %d of %d row(s) rejected - an athlete cannot be their own coach.',
+                16, 1, @Rejected, @Total);
+END;
 GO
 
 -- Question 5
-CREATE TRIGGER TRG_REGISTRATION_SEX_INS
+CREATE OR ALTER TRIGGER TRG_REGISTRATION_SEX_INS
 ON ATHLETES_DISCIPLINES_REGISTRATION
 INSTEAD OF INSERT
 AS
@@ -352,17 +398,17 @@ BEGIN
    FROM inserted i
         LEFT JOIN ATHLETES   a ON a.PERSONID   = i.ATHLETEID
         LEFT JOIN CATEGORIES c ON c.CATEGORYID = i.CATEGORYID
-   WHERE a.SEX IS NULL
-      OR c.SEX IS NULL
+   WHERE a.PERSONID IS NULL
+      OR c.CATEGORYID IS NULL
       OR a.SEX = c.SEX;
 
    IF @Rejected > 0
       RAISERROR('ATHLETES_DISCIPLINES_REGISTRATION: %d of %d row(s) rejected - athlete sex differs from category sex.',
-                10, 1, @Rejected, @Total);
-END
+                16, 1, @Rejected, @Total);
+END;
 GO
 
-CREATE TRIGGER TRG_REGISTRATION_SEX_UPD
+CREATE OR ALTER TRIGGER TRG_REGISTRATION_SEX_UPD
 ON ATHLETES_DISCIPLINES_REGISTRATION
 AFTER UPDATE
 AS
@@ -376,10 +422,10 @@ BEGIN
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
 
-   DECLARE @Invalid TABLE (REGISTRATIONID numeric(18,0) PRIMARY KEY);
+   DECLARE @Invalid TABLE (REGISTRATIONID numeric(18,0) NOT NULL);
 
    INSERT INTO @Invalid (REGISTRATIONID)
-   SELECT i.REGISTRATIONID
+   SELECT DISTINCT i.REGISTRATIONID
    FROM inserted i
         JOIN ATHLETES   a ON a.PERSONID   = i.ATHLETEID
         JOIN CATEGORIES c ON c.CATEGORYID = i.CATEGORYID
@@ -399,13 +445,13 @@ BEGIN
            JOIN deleted  d ON d.REGISTRATIONID = r.REGISTRATIONID;
 
       RAISERROR('ATHLETES_DISCIPLINES_REGISTRATION: %d of %d row(s) not updated - athlete sex differs from category sex.',
-                10, 1, @Rejected, @Total);
+                16, 1, @Rejected, @Total);
    END
-END
+END;
 GO
 
 -- Question 6
-CREATE TRIGGER TRG_EVENT_PARTICIPANTS_INS
+CREATE OR ALTER TRIGGER TRG_EVENT_PARTICIPANTS_INS
 ON EVENT__PARTICIPANTS
 INSTEAD OF INSERT
 AS
@@ -429,7 +475,12 @@ BEGIN
 
    INSERT INTO EVENT__PARTICIPANTS
           (EVENTID, REGISTRATIONID, LANENUMBER, TIMEMARK, FINISHINGPOSITION, BIBNUMBER)
-   SELECT i.EVENTID, i.REGISTRATIONID, i.LANENUMBER, i.TIMEMARK, i.FINISHINGPOSITION, i.BIBNUMBER
+   SELECT i.EVENTID,
+          i.REGISTRATIONID,
+          i.LANENUMBER,
+          i.TIMEMARK,
+          i.FINISHINGPOSITION,
+          i.BIBNUMBER
    FROM inserted i
         LEFT JOIN EVENTS e
              ON e.EVENTID = i.EVENTID
@@ -443,11 +494,11 @@ BEGIN
 
    IF @Rejected > 0
       RAISERROR('EVENT__PARTICIPANTS: %d of %d row(s) rejected - registration edition/category/discipline differs from the event.',
-                10, 1, @Rejected, @Total);
-END
+                16, 1, @Rejected, @Total);
+END;
 GO
 
-CREATE TRIGGER TRG_EVENT_PARTICIPANTS_UPD
+CREATE OR ALTER TRIGGER TRG_EVENT_PARTICIPANTS_UPD
 ON EVENT__PARTICIPANTS
 INSTEAD OF UPDATE
 AS
@@ -519,8 +570,14 @@ BEGIN
    )
    INSERT INTO @Pairs (OLD_EVENTID, OLD_REGISTRATIONID, EVENTID, REGISTRATIONID,
                        LANENUMBER, TIMEMARK, FINISHINGPOSITION, BIBNUMBER)
-   SELECT D.EVENTID, D.REGISTRATIONID, I.EVENTID, I.REGISTRATIONID,
-          I.LANENUMBER, I.TIMEMARK, I.FINISHINGPOSITION, I.BIBNUMBER
+   SELECT D.EVENTID,
+          D.REGISTRATIONID,
+          I.EVENTID,
+          I.REGISTRATIONID,
+          I.LANENUMBER,
+          I.TIMEMARK,
+          I.FINISHINGPOSITION,
+          I.BIBNUMBER
    FROM D
         JOIN I
           ON  I.RN = D.RN
@@ -548,7 +605,15 @@ BEGIN
           AND r.CATEGORYID    = e.CATEGORYID
           AND r.DISCIPLINESID = e.DISCIPLINESID);
 
-   SELECT @Rejected = @Total - COUNT(*) FROM @Pairs WHERE IS_VALID = 1;
+   SELECT @Rejected = COUNT(*)
+   FROM inserted i
+        JOIN EVENTS e
+             ON e.EVENTID = i.EVENTID
+        JOIN ATHLETES_DISCIPLINES_REGISTRATION r
+             ON r.REGISTRATIONID = i.REGISTRATIONID
+   WHERE r.EDITIONID     <> e.EDITIONID
+      OR r.CATEGORYID    <> e.CATEGORYID
+      OR r.DISCIPLINESID <> e.DISCIPLINESID;
 
    UPDATE ep
       SET EVENTID           = p.EVENTID,
@@ -565,6 +630,6 @@ BEGIN
 
    IF @Rejected > 0
       RAISERROR('EVENT__PARTICIPANTS: %d of %d row(s) not updated - registration edition/category/discipline differs from the event.',
-                10, 1, @Rejected, @Total);
-END
+                16, 1, @Rejected, @Total);
+END;
 GO
