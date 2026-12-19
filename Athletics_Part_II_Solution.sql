@@ -296,12 +296,10 @@ GO
 
 CREATE TRIGGER TRG_TRAINED_BY_UPD
 ON TRAINED_BY
-AFTER UPDATE
+INSTEAD OF UPDATE
 AS
 BEGIN
    SET NOCOUNT ON;
-
-   IF TRIGGER_NESTLEVEL(@@PROCID) > 1 RETURN;
 
    DECLARE @Total int, @Rejected int;
 
@@ -310,21 +308,18 @@ BEGIN
 
    SELECT @Rejected = COUNT(*) FROM inserted WHERE ATHLETEID = COACHID;
 
-   IF @Rejected > 0
-   BEGIN
-      UPDATE tb
-         SET ATHLETEID = d.ATHLETEID,
-             COACHID   = d.COACHID,
-             STARTDATE = d.STARTDATE,
-             ENDDATE   = d.ENDDATE
-      FROM TRAINED_BY tb
-           JOIN inserted i ON i.HISTORYID = tb.HISTORYID
-           JOIN deleted  d ON d.HISTORYID = i.HISTORYID
-      WHERE i.ATHLETEID = i.COACHID;
+   UPDATE tb
+      SET ATHLETEID = i.ATHLETEID,
+          COACHID   = i.COACHID,
+          STARTDATE = i.STARTDATE,
+          ENDDATE   = i.ENDDATE
+   FROM TRAINED_BY tb
+        JOIN inserted i ON i.HISTORYID = tb.HISTORYID
+   WHERE i.ATHLETEID <> i.COACHID;
 
+   IF @Rejected > 0
       RAISERROR('TRAINED_BY: %d of %d row(s) not updated - an athlete cannot be their own coach.',
                 10, 1, @Rejected, @Total);
-   END
 END
 GO
 
@@ -364,43 +359,38 @@ GO
 
 CREATE TRIGGER TRG_REGISTRATION_SEX_UPD
 ON ATHLETES_DISCIPLINES_REGISTRATION
-AFTER UPDATE
+INSTEAD OF UPDATE
 AS
 BEGIN
    SET NOCOUNT ON;
-
-   IF TRIGGER_NESTLEVEL(@@PROCID) > 1 RETURN;
 
    DECLARE @Total int, @Rejected int;
 
    SELECT @Total = COUNT(*) FROM inserted;
    IF @Total = 0 RETURN;
 
-   DECLARE @Invalid TABLE (REGISTRATIONID numeric(18,0) PRIMARY KEY);
-
-   INSERT INTO @Invalid (REGISTRATIONID)
-   SELECT i.REGISTRATIONID
+   SELECT @Rejected = COUNT(*)
    FROM inserted i
         JOIN ATHLETES   a ON a.PERSONID   = i.ATHLETEID
         JOIN CATEGORIES c ON c.CATEGORYID = i.CATEGORYID
    WHERE a.SEX <> c.SEX;
 
-   SET @Rejected = @@ROWCOUNT;
+   UPDATE r
+      SET EDITIONID     = i.EDITIONID,
+          ATHLETEID     = i.ATHLETEID,
+          CATEGORYID    = i.CATEGORYID,
+          DISCIPLINESID = i.DISCIPLINESID
+   FROM ATHLETES_DISCIPLINES_REGISTRATION r
+        JOIN inserted i ON i.REGISTRATIONID = r.REGISTRATIONID
+        LEFT JOIN ATHLETES   a ON a.PERSONID   = i.ATHLETEID
+        LEFT JOIN CATEGORIES c ON c.CATEGORYID = i.CATEGORYID
+   WHERE a.SEX IS NULL
+      OR c.SEX IS NULL
+      OR a.SEX = c.SEX;
 
    IF @Rejected > 0
-   BEGIN
-      UPDATE r
-         SET EDITIONID     = d.EDITIONID,
-             ATHLETEID     = d.ATHLETEID,
-             CATEGORYID    = d.CATEGORYID,
-             DISCIPLINESID = d.DISCIPLINESID
-      FROM ATHLETES_DISCIPLINES_REGISTRATION r
-           JOIN @Invalid x ON x.REGISTRATIONID = r.REGISTRATIONID
-           JOIN deleted  d ON d.REGISTRATIONID = r.REGISTRATIONID;
-
       RAISERROR('ATHLETES_DISCIPLINES_REGISTRATION: %d of %d row(s) not updated - athlete sex differs from category sex.',
                 10, 1, @Rejected, @Total);
-   END
 END
 GO
 
